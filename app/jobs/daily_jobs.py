@@ -16,7 +16,7 @@ from app.db.session import SessionLocal
 from app.models.enums import Language
 from app.models.user import User
 from app.services.daily_astrology_service import get_or_create_daily_positions
-from app.services.generic_horoscope_service import generate_all_signs_for_date
+from app.services.generic_horoscope_service import fetch_all_daily_horoscopes
 from app.services.personal_forecast_service import ProfileIncompleteError, get_or_generate_daily_forecast
 from app.services.subscription_service import is_premium
 from app.services.timezone_utils import today_in_app_timezone
@@ -34,11 +34,23 @@ def calculate_daily_positions_job() -> None:
 
 
 def generate_generic_horoscopes_job() -> None:
+    """One sign failing (e.g. a freehoroscopeapi.com hiccup) never aborts
+    the other 11 or the other configured languages — see
+    fetch_all_daily_horoscopes for the per-sign retry/fallback behavior."""
     db = SessionLocal()
     try:
+        target_date = today_in_app_timezone()
         for language in Language:
-            generate_all_signs_for_date(db, for_date=today_in_app_timezone(), language=language)
-        logger.info("Generic horoscopes ready for %s", today_in_app_timezone())
+            result = fetch_all_daily_horoscopes(db, for_date=target_date, language=language)
+            if result["failed"]:
+                logger.error(
+                    "Generic horoscopes for %s (%s): %d sign(s) permanently failed: %s",
+                    target_date, language.value, len(result["failed"]), result["failed"],
+                )
+            logger.info(
+                "Generic horoscopes ready for %s (%s): fetched=%d failed=%d already_cached=%d",
+                target_date, language.value, len(result["succeeded"]), len(result["failed"]), len(result["already_cached"]),
+            )
     finally:
         db.close()
 

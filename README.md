@@ -43,11 +43,56 @@ fully testable out of the box:
 |---|---|---|---|
 | `AstrologyProvider` | `services/astrology/provider.py` | `mock_provider.py` (low-precision Keplerian elements, no native deps) | `swisseph_provider.py` (`pyswisseph`) |
 | `AIProvider` | `services/ai/provider.py` | `mock_provider.py` (deterministic Greek/English phrase banks) | `llm_provider.py` (OpenAI or Anthropic) |
-| `GenericHoroscopeProvider` | `services/generic_horoscope/provider.py` | `mock_provider.py` | `external_provider.py` (adapt to a real vendor) |
+| `GenericHoroscopeProvider` | `services/generic_horoscope/provider.py` | `mock_provider.py` | `external_provider.py` (generic vendor-agnostic placeholder) or `free_horoscope_api_provider.py` (live, wired to freehoroscopeapi.com) |
 
 Select each via env var: `ASTROLOGY_PROVIDER`, `AI_PROVIDER`,
 `GENERIC_HOROSCOPE_PROVIDER`. Nothing outside these three modules ever
 imports `swisseph`, an LLM SDK, or a horoscope vendor's client directly.
+
+#### Live generic horoscope: freehoroscopeapi.com
+
+`GENERIC_HOROSCOPE_PROVIDER=freehoroscopeapi` fetches real daily
+horoscopes from `https://freehoroscopeapi.com` (`FREE_HOROSCOPE_API_BASE_URL`,
+no API key needed) via `free_horoscope_api_provider.py`. English content
+only for now — no AI translation/rewrite has been added yet (planned for
+a later milestone).
+
+```bash
+GENERIC_HOROSCOPE_PROVIDER=freehoroscopeapi
+```
+
+Manual live check (hits the real third-party API, no backend/DB needed):
+
+```bash
+python -m scripts.test_free_horoscope_api
+```
+
+**Caching**: `generic_horoscope_service.get_or_create_daily_horoscope`
+sits in front of every provider — `GET /api/v1/horoscope/daily/{sign}`
+checks the DB for today's row first and only calls the provider on a
+cache miss (lazy population), so users never trigger an external request
+directly and a slot is fetched at most once per (date, sign, period,
+language) — enforced by the same `UniqueConstraint` as before, race-safe
+via `IntegrityError` retry-read.
+
+**Fallback if freehoroscopeapi.com is unreachable** (timeout, DNS/network
+error, non-200, invalid JSON, empty/mismatched content — none of these
+crash the backend):
+1. Today's cached row (no external call needed).
+2. A fresh live fetch.
+3. The most recent older cached row, served with its own true `date` and
+   `is_stale: true` in the response — never relabeled as today's.
+4. DEV/STAGING ONLY, opt-in via `GENERIC_HOROSCOPE_DEV_MOCK_FALLBACK=true`:
+   deterministic Mock content (tagged `source_provider="mock-fallback"`
+   in the DB, never in production regardless of the flag).
+5. Otherwise: `503 Service Unavailable` — a controlled error, not a 500.
+
+**Nightly job**: `fetch_all_daily_horoscopes` (used by both the
+`00:10` scheduled job and, transitively, the lazy-fetch path) fetches the
+12 signs with bounded concurrency (4 at a time — it's only 12 requests,
+not worth either serializing or firing all at once), skips signs already
+cached, retries a failed sign once, and never lets one permanently-failing
+sign abort the other 11.
 
 **⚠️ Swiss Ephemeris licensing**: `pyswisseph` is dual-licensed (AGPL or a
 paid commercial license from Astrodienst AG). Verify the commercial
